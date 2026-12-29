@@ -1,0 +1,229 @@
+================================================================================
+RepoGuard — PROJECT EXPLANATION (Architecture, Data Flow, Design Decisions)
+================================================================================
+
+1. WHAT PROBLEM DOES THIS SOLVE?
+--------------------------------------------------------------------------------
+Developers joining a repository or reviewing a pull request need answer two
+questions quickly:
+  (a) "Where is this behavior implemented and why?"  -> Codebase Chat (RAG)
+  (b) "Is this PR safe to merge?"                     -> Agentic PR Review
+
+RepoGuard combines three ideas in one application:
+  1. AST-aware repository indexing instead of naive line splitting
+  2. Retrieval-Augmented Generation with real file:line citations
+  3. A deterministic 8-node LangGraph review pipeline with isolated test
+     execution and a mandatory human approval gate
+
+Nothing is mocked: the parser reads real source files, the embeddings are real
+vectors (pgvector or hashed vectors), the LLM is Ollama/OpenAI or an honest
+offline fallback, the sandbox launches real Docker containers, and the webhook
+verifies real HMAC signatures.
+
+2. HIGH-LEVEL COMPONENTS
+--------------------------------------------------------------------------------
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Next.js 14 Dashboard (Pages Router + Tailwind)                             │
+│   Overview | Repositories | Codebase Chat | PR Reviews | Observability      │
+└───────────────────────────────┬────────────────────────────────────────────┘
+                                │ HTTP/JSON (NEXT_PUBLIC_API_URL)
+┌───────────────────────────────▼────────────────────────────────────────────┐
+│ FastAPI Backend (backend/app/)                                             │
+│  main.py      routes, lifecycle, background tasks, webhook                 │
+│  security.py  API key, rate limit, HMAC signature                          │
+│  indexing.py  repo/file ingest + chunk persistence                         │
+│  parser.py    Tree-sitter AST chunker + unified diff parser                │
+│  embeddings.py provider abstraction (local / ollama / openai)              │
+│  retriever.py pgvector cosine similarity or Python fallback + rerank       │
+│  llm.py       chat answers and structured review verdicts                  │
+│  agent.py     LangGraph StateGraph (8 nodes)                               │
+│  sandbox.py   hardened Docker test execution                               │
+│  github.py    GitHub REST client (parse_repo_url, tree/blob/diff/comments) │
+│  models.py    SQLAlchemy ORM (6 tables)                                    │
+│  db.py        engine, vector column negotiation, init_db                   │
+└───────┬───────────────────┬────────────────────┬───────────────────────────┘
+        │                   │                    │
+        ▼                   ▼                    ▼
+ PostgreSQL + pgvector   Redis (rate limit)   Ollama / OpenAI / Docker daemon
+ (6 tables, 768/384      (fallback: memory)   (sandbox images, network off)
+  vectors, JSON fallback)
+
+3. DATA MODEL (backend/app/models.py)
+--------------------------------------------------------------------------------
+repositories
+  id, name, url, source ("sample" | "github"), status, progress,
+  files_indexed, chunks_count, error_message, created_at, updated_at
+
+code_chunks
+  id, repository_id (FK), path, start_line, end_line, symbol_name,
+  chunk_type ("function" | "class" | "method" | "module"), language,
+  content, content_hash, embedding (Vector(N) when pgvector exists, else JSON)
+
+reviews
+  id, repository_id (FK), pr_number, pr_title, pr_url, status
+  ("queued" | "running" | "awaiting_approval" | "approved" | "rejected" | "failed"),
+  summary, verdict, confidence, test_result (JSON), diff (text),
+  duration_seconds, error_message, created_at, updated_at
+
+review_comments / findings
+  id, review_id (FK), path, line, severity ("critical" | "high" | "medium" |
+  "low"), category, source ("ai_suggestion" | "test_failure"), title,
+  message, suggested_fix, confidence, approved (bool)
+
+execution_traces
+  id, review_id (FK), node_name, status, started_at, finished_at,
+  duration_ms, tokens_in, tokens_out, error, detail (JSON)
+
+chat_messages
+  id, repository_id (FK), role ("user" | "assistant"), content,
+  sources (JSON citations), provider, tokens_in, tokens_out, latency_ms
+
+4. INGESTION & AST PARSING (parser.py, indexing.py)
+--------------------------------------------------------------------------------
+Supported languages via Tree-sitter grammars:
+  Python (.py), JavaScript (.js/.mjs/.cjs/.jsx), TypeScript (.ts/.tsx)
+
+parse_file(path, content) walks the syntax tree and emits one CodeChunk per:
+  - function_definition / function_declaration / arrow_function
+  - class_definition / class_declaration / interface_declaration
+  - method_definition inside classes (class bodies are visited so methods
+    become their own chunks instead of one giant class blob)
+  - module-level fallback chunk when no symbols are found
+
+Each chunk stores: path, symbol_name, chunk_type, language, start_line,
+end_line, content, and a SHA-256 content hash. File size > MAX_FILE_BYTES and
+MAX_INDEXED_FILES limits prevent runaway ingestion.
+
+parse_diff(diff_text) returns ChangedFile(path, added_lines, patch, language)
+using EXTENSION_TO_LANGUAGE, so the review agent knows the language of every
+changed file.
+
+5. EMBEDDINGS & RAG (embeddings.py, retriever.py)
+--------------------------------------------------------------------------------
+Provider abstraction:
+  - local_embed: deterministic 384-dim hashing of token n-grams; zero setup
+  - ollama_embed: POST {OLLAMA_BASE_URL}/api/embeddings with nomic-embed-text
+    (768 dims)
+  - openai_embed: OpenAI-compatible /v1/embeddings (text-embedding-3-small,
+    1536 dims)
+
+db.vector_support_enabled() attempts "CREATE EXTENSION IF NOT EXISTS vector".
+On success code_chunks.embedding is pgvector.Vector(dimensions); on failure it
+logs one warning ("pgvector_unavailable_using_json_fallback") and uses JSON.
+
+retrieve_chunks(db, repository_id, question, top_k):
+  - embeds the question with the active provider
+  - if pgvector: orders by embedding.cosine_distance(query_vec), limit top_k*4
+  - else: loads JSON embeddings and ranks with Python cosine_similarity
+  - applies a lexical keyword rerank (symbol/path/token overlap) so identifier
+    queries like "authenticate" surface the exact function
+  - returns scored SourceCitation(path, start_line, end_line, symbol_name,
+    content, score)
+
+answer_question() builds a prompt containing numbered citations and asks the
+LLM to answer only from context. Every response includes sources[], provider,
+tokens_in, tokens_out, and latency_ms. With LLM_PROVIDER=local it returns a
+clearly labeled deterministic extractive answer instead of pretending to be AI.
+
+6. THE 8-NODE LANGGRAPH REVIEW WORKFLOW (agent.py)
+--------------------------------------------------------------------------------
+build_review_graph() compiles a StateGraph with 8 named nodes executed in order:
+
+  1. diff_analyzer
+     Parses unified diff into ChangedFile records, counts added/removed lines,
+     and attaches language metadata.
+
+  2. context_retriever
+     For each changed file, retrieves nearby AST chunks from the repository's
+     vector store so the reviewer sees surrounding definitions and callers.
+
+  3. test_runner
+     Copies the workspace (sample fixtures or cloned GitHub repo) to a temp
+     directory, detects an allow-listed test command (python -m pytest or
+     python -m unittest discover), and calls sandbox.run_tests().
+     Outcomes: "passed", "failed" (confirmed test_failure finding),
+     "blocked" (disallowed command), "unavailable" (Docker daemon down),
+     or "skipped" (run_sandbox_tests=false).
+
+  4. security_reviewer
+     Looks for secrets, eval/exec, shell=True, unsafe deserialization, SQL
+     concatenation, weak hashing, and bare excepts. Uses LLM structured output
+     when configured, deterministic rules otherwise.
+
+  5. logic_reviewer
+     Checks correctness smells, missing error handling, and API contract drift
+     using diff + retrieved context.
+
+  6. result_validator
+     Deduplicates findings, clamps confidence to MIN_FINDING_CONFIDENCE,
+     caps results at MAX_FINDINGS_PER_REVIEW, and assigns severity/source.
+
+  7. human_approval
+     Sets status="awaiting_approval". No GitHub comment is posted yet. The UI
+     displays findings and lets a human Approve or Reject.
+
+  8. github_comment_publisher
+     Only runs after approval; if a real GitHub PR is attached and GITHUB_TOKEN
+     is configured, posts a Markdown review comment via GitHubClient. For the
+     sample fixture it records "published" locally without external calls.
+
+Every node writes an ExecutionTrace row (node_name, status, duration_ms,
+tokens, error, detail), so the Observability panel shows the full timeline.
+
+7. DOCKER SANDBOX SECURITY (sandbox.py)
+--------------------------------------------------------------------------------
+container_kwargs() returns hardened Docker run parameters:
+  image:            SANDBOX_IMAGE (default python:3.12-slim)
+  user:             "65532:65532" (non-root)
+  network_disabled: True
+  read_only:        True
+  cap_drop:         ["ALL"]
+  security_opt:     ["no-new-privileges:true"]
+  mem_limit:        "512m"
+  nano_cpus:        1_000_000_000 (1 vCPU)
+  pids_limit:       128
+  tmpfs:            {"/tmp": "rw,noexec,nosuid,size=128m"}
+  environment:      {"PYTHONDONTWRITEBYTECODE": "1"}
+
+Only allow-listed commands are accepted (detect_test_command), preventing
+arbitrary shell execution from untrusted PR diffs. Docker exceptions are caught
+and returned as {"status": "unavailable", "error": ...} so a missing daemon
+never crashes the review pipeline.
+
+8. API & FRONTEND COMMUNICATION
+--------------------------------------------------------------------------------
+Frontend lib/api.ts uses fetch() against NEXT_PUBLIC_API_URL (default
+http://localhost:8000) with cache: "no-store". Dashboard refreshes
+/status, /api/metrics, repositories, and reviews every 10 seconds, and polls
+more frequently while indexing or a review is queued/running.
+
+Primary endpoints (full reference in API_DOCUMENTATION.txt):
+  GET  /health, /api/status, /api/metrics
+  GET/POST/DELETE /api/repositories, /api/repositories/{id}/progress,
+       /files, /reindex, /{id}/chat, /{id}/chat/history
+  GET/POST /api/reviews, GET /api/reviews/{id}, POST /api/reviews/{id}/approve,
+       POST /api/reviews/{id}/reject
+  POST /api/github/webhook
+
+9. SECURITY MODEL
+--------------------------------------------------------------------------------
+- Repository URLs are strictly validated against ^https://github.com/[\w.-]+/[\w.-]+/?$.
+- Webhook signatures use hmac.compare_digest over sha256(secret, raw_body).
+- Optional API_KEY gate uses X-API-Key with constant-time comparison.
+- Rate limiting uses Redis sliding/fixed window keyed by client IP or API key.
+- structlog filters known secret keys and values from log events.
+- .env is never packaged in the release archive.
+
+10. HONEST LIMITATIONS
+--------------------------------------------------------------------------------
+- If pgvector is missing locally, similarity search uses JSON + Python cosine
+  over all chunks (fine for sample/small repos, slower at 100k+ chunks).
+- If Docker daemon is unavailable, test execution reports "unavailable" and
+  findings remain AI suggestions; no test-backed confirmations are claimed.
+- If Ollama is not installed, switch to LLM_PROVIDER=local /
+  EMBEDDING_PROVIDER=local for an offline deterministic mode.
+- LangGraph emits one known pending deprecation warning from
+  langgraph/checkpoint/serde/jsonplus.py; it does not affect behavior.
+- Mounting /var/run/docker.sock into the backend container grants root-equivalent
+  host access and is disabled by default in docker-compose.yml.
+================================================================================

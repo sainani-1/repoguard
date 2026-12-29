@@ -1,0 +1,388 @@
+================================================================================
+RepoGuard — BEGINNER SETUP GUIDE (Windows / macOS / Linux)
+================================================================================
+
+This guide assumes you have never used Docker, FastAPI, Next.js, PostgreSQL, or
+Ollama before. Every command is written out with:
+  1) WHERE to run it
+  2) THE EXACT COMMAND
+  3) WHAT IT DOES
+  4) WHAT YOU SHOULD SEE
+
+--------------------------------------------------------------------------------
+0. WHERE THE PROJECT LIVES
+--------------------------------------------------------------------------------
+On this machine the unzipped project folder is:
+
+  D:\GenAI Projects\Project #1 OC\Project #1
+
+Inside it you will find:
+  .env.example          <- safe template of configuration values
+  docker-compose.yml    <- starts PostgreSQL(pgvector), Redis, backend, frontend
+  backend\              <- FastAPI Python application + tests + sample fixtures
+  frontend\             <- Next.js + React + TypeScript + Tailwind dashboard
+  migrations\           <- Alembic database schema
+  docs\                 <- extra architecture notes
+  README.md             <- project overview
+  SETUP_GUIDE.txt       <- THIS FILE
+  PROJECT_EXPLANATION.txt
+  INTERVIEW_PREPARATION.txt
+  API_DOCUMENTATION.txt
+  TROUBLESHOOTING.txt
+  DEPLOYMENT_GUIDE.txt
+
+IMPORTANT: The .env file is intentionally NOT included in the ZIP (so no secrets
+leak). You will create it yourself in Step 2 below.
+
+--------------------------------------------------------------------------------
+1. HOW TO OPEN A TERMINAL IN THE PROJECT FOLDER
+--------------------------------------------------------------------------------
+Option A — VS Code (recommended):
+  a. Open VS Code.
+  b. File > Open Folder... and select:
+       D:\GenAI Projects\Project #1 OC\Project #1
+  c. Press Ctrl + ` (the backtick key, usually under Esc) OR choose
+     Terminal > New Terminal.
+  d. The terminal prompt should show the project path.
+  e. Verify with:
+       Get-Location
+     Expected output:
+       Path
+       ----
+       D:\GenAI Projects\Project #1 OC\Project #1
+
+Option B — Windows PowerShell from File Explorer:
+  a. Open File Explorer and navigate to:
+       D:\GenAI Projects\Project #1 OC\Project #1
+  b. Click the address bar at the top, type "powershell", press Enter.
+  c. A PowerShell window opens already inside the project folder.
+
+Option C — Command Prompt (CMD):
+  a. Same as Option B, but type "cmd" in the address bar.
+
+Mac / Linux:
+  cd "/path/to/RepoGuard"
+  pwd
+
+Throughout this guide, commands starting with "PS>" are PowerShell commands.
+Commands without "PS>" work in any terminal once you are in the right folder.
+
+--------------------------------------------------------------------------------
+2. INSTALL THE TOOLS YOU NEED
+--------------------------------------------------------------------------------
+CHOOSE ONE PATH:
+  PATH A (Easiest): Docker Desktop — runs PostgreSQL, pgvector, Redis, backend,
+                    and frontend with one command.
+  PATH B (Manual):  Install Python 3.12, Node 20+, PostgreSQL, Redis, Ollama
+                    separately and start services one by one.
+
+You can use Path A even if you have never installed PostgreSQL or Redis, because
+Docker downloads preconfigured containers for you.
+
+--- PATH A: Docker Desktop ---
+a. Download and install Docker Desktop:
+     https://www.docker.com/products/docker-desktop/
+b. Open Docker Desktop and wait until the bottom-left status says
+   "Engine running" (a green/blue indicator).
+c. Verify in your terminal:
+     docker --version
+   Expected: something like "Docker version 29.7.2, build ..."
+d. Verify Compose:
+     docker compose version
+   Expected: "Docker Compose version v2.x.x"
+
+--- PATH B: Manual tools ---
+a. Python 3.12:
+     https://www.python.org/downloads/
+     During installation CHECK "Add Python to PATH".
+     Verify: python --version   -> Python 3.12.x
+b. Node.js 20+ (LTS):
+     https://nodejs.org/
+     Verify: node --version     -> v20.x or newer
+             npm --version      -> 10.x or newer
+c. PostgreSQL 15+ with pgvector extension (or use Docker just for the DB):
+     PS> docker run -d --name repoguard-db -p 5432:5432 `
+          -e POSTGRES_USER=repoguard -e POSTGRES_PASSWORD=repoguard `
+          -e POSTGRES_DB=repoguard pgvector/pgvector:pg16
+d. Redis:
+     PS> docker run -d --name repoguard-redis -p 6379:6379 redis:7-alpine
+e. Ollama (local AI models, free, no API key):
+     https://ollama.com/download
+     After installing, run:
+       ollama pull llama3.2
+       ollama pull nomic-embed-text
+     Verify: ollama list
+     Expected: a table with "llama3.2:latest" and "nomic-embed-text:latest".
+
+--------------------------------------------------------------------------------
+3. CREATE YOUR .env FILE
+--------------------------------------------------------------------------------
+Run in the project root:
+
+  PS> Copy-Item .env.example .env
+  Mac/Linux: cp .env.example .env
+
+WHAT IT DOES: Copies the safe template to your private local config file.
+WHAT YOU SEE: No output (that means success).
+
+Open .env in VS Code (or Notepad) and confirm these lines exist:
+
+  DATABASE_URL=postgresql+psycopg://repoguard:repoguard@localhost:5432/repoguard
+  REDIS_URL=redis://localhost:6379/0
+  LLM_PROVIDER=ollama
+  LLM_MODEL=llama3.2
+  EMBEDDING_PROVIDER=ollama
+  EMBEDDING_MODEL=nomic-embed-text
+  EMBEDDING_DIMENSIONS=768
+  OLLAMA_BASE_URL=http://localhost:11434
+  SANDBOX_ENABLED=true
+  REQUIRE_HUMAN_APPROVAL=true
+  GITHUB_TOKEN=
+  GITHUB_WEBHOOK_SECRET=replace-with-random-secret
+
+WHAT EACH VARIABLE MEANS:
+  DATABASE_URL           Where chunks, repos, chats, and reviews are stored.
+  REDIS_URL              Used for API rate limiting (falls back to memory).
+  LLM_PROVIDER           "ollama" = free local AI; "openai" = paid API;
+                         "local" = offline deterministic answers, no model needed.
+  LLM_MODEL              Which chat model Ollama should call (llama3.2).
+  EMBEDDING_PROVIDER     Converts code into vectors for semantic search.
+  EMBEDDING_DIMENSIONS   Must match your embedding model:
+                           nomic-embed-text = 768
+                           local hashing    = 384
+                           text-embedding-3-small = 1536
+  GITHUB_TOKEN           Personal access token (only needed for real GitHub
+                         repositories/PRs, NOT for the sample fixture).
+  GITHUB_WEBHOOK_SECRET  Random string to verify incoming GitHub webhooks.
+  SANDBOX_ENABLED        true = run PR tests inside Docker; false = skip.
+  REQUIRE_HUMAN_APPROVAL true = never post PR comments without your approval.
+
+Optional: generate a real webhook secret:
+  PS> -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+Paste the result into GITHUB_WEBHOOK_SECRET.
+
+NOTE: If you do NOT have Ollama installed, switch .env to fully offline mode:
+  LLM_PROVIDER=local
+  EMBEDDING_PROVIDER=local
+  EMBEDDING_DIMENSIONS=384
+Everything still works (AST parsing, vector/hash search, heuristic review
+findings), but answers are deterministic templates instead of LLM prose.
+
+--------------------------------------------------------------------------------
+4. START THE APP — PATH A (DOCKER COMPOSE)
+--------------------------------------------------------------------------------
+In the project root terminal, run:
+
+  PS> docker compose up --build
+
+WHAT IT DOES:
+  - Builds the FastAPI backend image from backend\Dockerfile
+  - Builds the Next.js frontend image from frontend\Dockerfile
+  - Pulls pgvector/pgvector:pg16 (PostgreSQL + vector extension)
+  - Pulls redis:7-alpine
+  - Creates two persistent volumes so your data survives restarts
+  - Waits for DB and Redis health checks before starting the backend
+
+FIRST RUN TAKES 2–10 MINUTES (downloading images and npm packages).
+WHAT YOU SHOULD SEE AT THE END:
+  repoguard-db       | ... | healthy
+  repoguard-redis    | ... | healthy
+  repoguard-backend  | ... | healthy
+  repoguard-frontend | ... | Started
+
+Open in your browser:
+  Dashboard:  http://localhost:3000
+  API docs:   http://localhost:8000/docs
+  Health:     http://localhost:8000/health
+
+Expected /health JSON:
+  {"status":"ok","database":"ok","redis":"ok","pgvector":true,"version":"1.0.0"}
+
+To stop everything: press Ctrl + C, or run:
+  PS> docker compose down
+To wipe all data and start fresh:
+  PS> docker compose down -v
+
+OLLAMA INSIDE DOCKER:
+The Compose file sets OLLAMA_BASE_URL=http://host.docker.internal:11434 so the
+backend container can reach Ollama running on your Windows/macOS host. If Ollama
+is not running, change LLM_PROVIDER and EMBEDDING_PROVIDER to "local" in .env
+and restart with "docker compose up --build".
+
+DOCKER SANDBOX INSIDE COMPOSE:
+The backend container needs access to the host Docker daemon to launch test
+containers. In docker-compose.yml there is a commented "volumes:" block under
+"backend" with "/var/run/docker.sock:/var/run/docker.sock". Uncomment it ONLY if
+you understand the security implication (container gets root-equivalent host
+access). For local development (Path B), the backend runs on the host and can
+use Docker Desktop directly without this mount.
+
+--------------------------------------------------------------------------------
+5. START THE APP — PATH B (MANUAL, NO COMPOSE)
+--------------------------------------------------------------------------------
+TERMINAL 1 — Backend (PowerShell in project root):
+
+  PS> python -m venv backend\.venv
+  WHAT: Creates an isolated Python environment inside backend\.venv.
+
+  PS> backend\.venv\Scripts\Activate.ps1
+  WHAT: Activates it. Your prompt now starts with "(.venv)".
+  If PowerShell blocks scripts, run once:
+    PS> Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+  then activate again.
+
+  PS> pip install -r backend\requirements.txt
+  WHAT: Installs FastAPI, Tree-sitter, LangGraph, pgvector, docker SDK, pytest.
+  Expected: "Successfully installed ..." (may take 2–5 minutes).
+
+  PS> python -m alembic upgrade head
+  WHAT: Creates all 6 database tables and enables pgvector if installed.
+  Expected: "INFO [alembic.runtime.migration] Running upgrade -> 0001_initial"
+
+  PS> uvicorn app.main:app --app-dir backend --reload --port 8000
+  WHAT: Starts the FastAPI server with auto-reload on code edits.
+  Expected: "Application startup complete." and "Uvicorn running on http://127.0.0.1:8000"
+
+TERMINAL 2 — Frontend (PowerShell in project root):
+
+  PS> cd frontend
+  PS> npm install
+  WHAT: Downloads Next.js, React, Tailwind, TypeScript, Lucide, react-markdown.
+  Expected: "added 207 packages" (may take 2–5 minutes).
+
+  PS> npm run dev
+  WHAT: Starts the Next.js dev server.
+  Expected: "✓ Ready in ..." and "http://localhost:3000"
+
+Open http://localhost:3000.
+
+IMPORTANT WINDOWS NOTE ABOUT "#" IN FOLDER NAMES:
+Next.js 14 has a known bug when the project path contains "#" (this workspace is
+"D:\GenAI Projects\Project #1 OC\Project #1"): "npm run build" / "npm run dev"
+may fail with "Project \0#1 OC" or a Client Manifest error. Two clean fixes:
+  1) Use Docker Compose (builds inside /app, which has no "#") — recommended.
+  2) Copy the "frontend" folder to a path without "#", e.g.
+       PS> robocopy "frontend" "C:\RepoGuard\frontend" /E /XD .next node_modules
+       PS> cd C:\RepoGuard\frontend
+       PS> npm install
+       PS> npm run dev
+  Keep the backend at its current path; only the frontend needs the clean path.
+  See TROUBLESHOOTING.txt for details.
+
+--------------------------------------------------------------------------------
+6. FIRST-RUN WALKTHROUGH (NO GITHUB ACCOUNT NEEDED)
+--------------------------------------------------------------------------------
+a. Open http://localhost:3000. You should see the "Control Center" dashboard
+   with green "API ok" and "DB ok" badges. If it says "connecting...", refresh.
+
+b. Click "Repositories" in the left sidebar.
+
+c. Click "Load Sample Repo".
+   WHAT: Calls POST /api/repositories with {"source":"sample"}. The backend
+   parses 6 Python/TypeScript files with Tree-sitter into ~29 AST chunks and
+   embeds them via Ollama (or local hashing).
+   WHAT YOU SEE: A card "sample/sample-repo" with status "ready", progress 100%,
+   6 files, 29 AST chunks. The "Files" button shows the indexed file list.
+
+d. Click "Chat" on that repository (or "Codebase Chat" in the sidebar).
+   Type: "Where is authentication implemented?"
+   Click "Ask".
+   WHAT YOU SEE: A grounded answer mentioning sample_app/auth.py and
+   authenticate/verify_password, plus citation chips like
+   "sample_app/auth.py:12-24". Provider badge shows "ollama" (or "local").
+
+e. Click "Repositories" > "Sample PR Review".
+   WHAT: Creates a review of backend/sample_fixtures/sample_pr.diff, which
+   intentionally contains a hardcoded API key, eval(password), and bare except.
+   The 8 LangGraph nodes run and their trace is saved.
+   WHAT YOU SEE: Status "awaiting approval", 8 trace entries with latencies,
+   and 2 critical findings labeled "AI SUGGESTION".
+
+f. Click "Approve & Publish" or "Reject".
+   Because no real GitHub PR is attached, publishing is a no-op that marks the
+   review "approved"; "Reject" marks it "rejected" without publishing.
+
+g. Click "Observability" to inspect aggregate metrics, the trace timeline, and
+   any recorded node errors.
+
+--------------------------------------------------------------------------------
+7. CONNECTING A REAL GITHUB REPOSITORY (OPTIONAL)
+--------------------------------------------------------------------------------
+a. Create a Personal Access Token (classic or fine-grained with Contents: Read
+   and Pull requests: Read & Write):
+     GitHub > Settings > Developer settings > Personal access tokens
+b. Put it in .env:
+     GITHUB_TOKEN=ghp_your_token_here
+     GITHUB_WEBHOOK_SECRET=your_random_string
+c. Restart the backend so the new .env is loaded
+   (Ctrl+C then re-run uvicorn, or "docker compose up --build --force-recreate").
+d. In the dashboard "Repositories", paste:
+     https://github.com/owner/repo
+   and click "Connect GitHub". Only public/accessible repos are supported;
+   URLs must match https://github.com/{owner}/{repo}.
+e. To review a real PR manually:
+     POST http://localhost:8000/api/reviews?repo_id=<ID>
+     with JSON {"pr_number": 12, "run_sandbox_tests": true}
+   Requires GITHUB_TOKEN so the backend can fetch the PR diff.
+f. To trigger reviews automatically on PR open/sync:
+   - GitHub repo > Settings > Webhooks > Add webhook
+   - Payload URL: http://<your-public-host>/api/github/webhook
+   - Content type: application/json
+   - Secret: same value as GITHUB_WEBHOOK_SECRET
+   - Events: "Pull requests"
+   - The backend verifies X-Hub-Signature-256 with HMAC-SHA256 before acting.
+   For local testing, expose port 8000 with a tunnel (e.g. ngrok) or test via
+   the API docs at /docs.
+
+--------------------------------------------------------------------------------
+8. RUN THE AUTOMATED TESTS
+--------------------------------------------------------------------------------
+Backend (PowerShell in project root):
+
+  PS> backend\.venv\Scripts\python.exe -m pytest -q
+  WHAT: Runs 23 tests covering parser, embeddings, RAG, GitHub client, security,
+        sandbox policy, LangGraph graph, and full API workflows using a temp
+        SQLite database.
+  Expected: "23 passed" (typical runtime ~12 seconds).
+
+Frontend (in the clean frontend path, or via Docker):
+
+  PS> npm run typecheck
+  Expected: no output (success).
+  PS> npm run build
+  Expected: "✓ Compiled successfully" and a route table showing "/".
+
+Database migration check:
+  PS> backend\.venv\Scripts\python.exe -m alembic current
+  Expected: "0001_initial (head)"
+
+Compose config check:
+  PS> docker compose config --quiet
+  Expected: no output and exit code 0.
+
+--------------------------------------------------------------------------------
+9. WHERE DATA IS STORED
+--------------------------------------------------------------------------------
+- Docker Compose: named volumes "repoguard_pgdata" and "repoguard_redisdata".
+- Local manual Postgres: database "repoguard" owned by user "repoguard".
+- Unit tests: temporary SQLite file in your OS temp directory, deleted after.
+- Sample fixture source: backend\sample_fixtures\ (safe to edit for experiments).
+
+--------------------------------------------------------------------------------
+10. WHAT TO DO IF SOMETHING FAILS
+--------------------------------------------------------------------------------
+Read TROUBLESHOOTING.txt — it covers:
+  - Docker daemon not running
+  - "extension vector is not available" / pgvector fallback
+  - Ollama connection refused from Docker
+  - Next.js "#" in Windows path
+  - Not enough disk space (ENOSPC)
+  - Webhook 401 signature mismatch
+  - Sandbox "unavailable" or "blocked"
+  - Migration errors
+
+Quick sanity check:
+  PS> docker compose ps
+  PS> docker compose logs backend --tail=80
+  PS> curl http://localhost:8000/health
+================================================================================

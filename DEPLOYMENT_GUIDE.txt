@@ -1,0 +1,142 @@
+================================================================================
+RepoGuard — DEPLOYMENT GUIDE
+================================================================================
+
+1. DEPLOYMENT OPTIONS
+--------------------------------------------------------------------------------
+A. Local / demo (Docker Compose, trusted machine)
+   docker compose up --build
+   Best for development and evaluation. Uses pgvector/pgvector:pg16,
+   redis:7-alpine, FastAPI, and Next.js.
+
+B. Single VPS (Ubuntu 22.04/24.04, 4 vCPU, 8 GB RAM)
+   Same docker compose file behind Nginx/Caddy + Let's Encrypt HTTPS.
+   Recommended for a small team.
+
+C. Managed cloud
+   - DB: Cloud SQL / RDS PostgreSQL with pgvector extension enabled
+   - Cache: ElastiCache / Redis Cloud
+   - API: Container service (Cloud Run, ECS, Fly.io) running backend/Dockerfile
+   - Web: Vercel or container running frontend/Dockerfile with
+     NEXT_PUBLIC_API_URL=https://api.your-domain.com
+   - AI: self-hosted Ollama on GPU VM or OpenAI-compatible API
+
+2. PRODUCTION .env CHECKLIST
+--------------------------------------------------------------------------------
+Generate strong secrets:
+  PS> -join ((1..48) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+
+Set at minimum:
+  APP_ENV=production
+  SECRET_KEY=<48-byte random hex>
+  API_KEY=<strong random key if dashboard sends X-API-Key>
+  DATABASE_URL=postgresql+psycopg://<user>:<password>@<host>:5432/<db>?sslmode=require
+  REDIS_URL=rediss://<user>:<password>@<host>:6379/0
+  GITHUB_TOKEN=<fine-grained token with Contents:Read, PR:Read&Write>
+  GITHUB_WEBHOOK_SECRET=<strong random secret>
+  ALLOWED_ORIGINS=https://dashboard.your-domain.com
+  NEXT_PUBLIC_API_URL=https://api.your-domain.com
+  REQUIRE_HUMAN_APPROVAL=true
+  RATE_LIMIT_PER_MINUTE=60
+  LOG_LEVEL=INFO
+
+Never commit .env. Never package .env in release ZIPs.
+
+3. DATABASE MIGRATIONS
+--------------------------------------------------------------------------------
+On startup, backend/app/main.py calls init_db() (create-all fallback) for local
+convenience. In production, run Alembic explicitly before starting new app
+containers:
+
+  backend\.venv\Scripts\python.exe -m alembic upgrade head
+  # or in container:
+  docker compose exec backend python -m alembic upgrade head
+
+Migration 0001_initial.py:
+  - attempts CREATE EXTENSION IF NOT EXISTS vector
+  - uses pgvector.Vector(EMBEDDING_DIMENSIONS) when available, else JSON
+  - creates 6 tables + indexes on (repository_id), (review_id), (path)
+
+Backup:
+  pg_dump -Fc -U repoguard -h <host> repoguard > repoguard_$(Get-Date -f yyyyMMdd).dump
+Restore:
+  pg_restore -U repoguard -h <host> -d repoguard repoguard_YYYYMMDD.dump
+
+4. SANDBOX HARDENING
+--------------------------------------------------------------------------------
+The sandbox already runs non-root, network-disabled, read-only, cap_drop=ALL,
+no-new-privileges, 512 MB / 1 vCPU / 128 PIDs, and allow-listed commands.
+
+To execute sandbox tests when the backend itself is containerized, you must
+mount the Docker socket:
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+
+WARNING: Docker socket access is root-equivalent on the host. Any code that can
+call the Docker API can mount the host filesystem. Only enable on isolated,
+trusted single-tenant hosts. For multi-tenant production prefer a dedicated
+remote sandbox (Firecracker microVMs, gVisor, Kubernetes Jobs with
+network policies, or a separate hardened Docker daemon endpoint via
+DOCKER_HOST=tcp://... with TLS client certs).
+
+5. GITHUB WEBHOOK SETUP
+--------------------------------------------------------------------------------
+GitHub repository > Settings > Webhooks > Add webhook:
+  Payload URL: https://api.your-domain.com/api/github/webhook
+  Content type: application/json
+  Secret: value of GITHUB_WEBHOOK_SECRET
+  SSL verification: Enable
+  Events: "Let me select individual events" -> Pull requests
+  Active: checked
+
+The backend verifies X-Hub-Signature-256 (HMAC-SHA256) before processing.
+Only opened/synchronize/reopened PR actions dispatch a review.
+
+6. TLS / REVERSE PROXY (Caddy example)
+--------------------------------------------------------------------------------
+api.your-domain.com {
+    reverse_proxy localhost:8000
+}
+dashboard.your-domain.com {
+    reverse_proxy localhost:3000
+}
+Set ALLOWED_ORIGINS=https://dashboard.your-domain.com and rebuild frontend with
+NEXT_PUBLIC_API_URL=https://api.your-domain.com.
+
+7. SCALING & PERFORMANCE
+--------------------------------------------------------------------------------
+- pgvector HNSW/IVFFlat index on code_chunks.embedding for repositories above
+  ~50k chunks (add a new Alembic revision; do not edit 0001_initial).
+- Run indexing and review tasks via Celery/Arq/RQ instead of FastAPI
+  BackgroundTasks for multi-worker deployments.
+- Set workers=1 if using in-memory rate limiter fallback and BackgroundTasks;
+  with Redis enabled, multiple workers are safe.
+- Use Ollama with GPU or OpenAI-compatible API for sub-second LLM latency.
+- MAX_INDEXED_FILES=300 and MAX_FILE_BYTES=200000 bound ingestion cost.
+
+8. MONITORING & HEALTH
+--------------------------------------------------------------------------------
+- GET /health reports database, redis, and pgvector status (use for K8s
+  liveness/readiness probes).
+- GET /api/metrics exposes repository/chunk/review counts, token totals,
+  average review seconds, and failure count.
+- execution_traces table stores per-node duration, tokens, and errors; visible
+  in the dashboard Observability panel.
+- structlog outputs JSON with secret redaction; ship to your log aggregator.
+- docker-compose.yml healthchecks:
+    db: pg_isready -U repoguard -d repoguard
+    redis: redis-cli ping
+    backend: python urllib urlopen http://localhost:8000/health
+    frontend (Dockerfile): wget -qO- http://localhost:3000
+
+9. SECURITY REVIEW BEFORE GOING LIVE
+--------------------------------------------------------------------------------
+- [ ] SECRET_KEY, API_KEY, GITHUB_WEBHOOK_SECRET are unique random values
+- [ ] .env excluded from images, git, and release archives
+- [ ] REQUIRE_HUMAN_APPROVAL=true
+- [ ] GitHub token has least-privilege scopes
+- [ ] HTTPS enabled for API, dashboard, and webhook
+- [ ] ALLOWED_ORIGINS restricted to your dashboard domain
+- [ ] Docker socket NOT mounted unless host is single-tenant and isolated
+- [ ] Database backups scheduled and restore tested
+- [ ] RATE_LIMIT_PER_MINUTE tuned for expected traffic

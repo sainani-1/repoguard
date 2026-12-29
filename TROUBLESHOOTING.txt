@@ -1,0 +1,202 @@
+================================================================================
+RepoGuard — TROUBLESHOOTING
+================================================================================
+
+Every error below was encountered during real development on Windows.
+Find the exact message, then apply the matching fix.
+
+--------------------------------------------------------------------------------
+1. DOCKER DAEMON NOT RUNNING
+--------------------------------------------------------------------------------
+Error:
+  failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine;
+  check if the path is correct and if the daemon is running:
+  open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.
+
+Cause: Docker Desktop is installed but not running (or WSL2 backend is stopped).
+Fix:
+  a. Start Docker Desktop from the Start Menu and wait for "Engine running".
+  b. Verify: docker info
+  c. Restart the backend after Docker starts.
+  d. RepoGuard still works without Docker if you set:
+       LLM_PROVIDER=local
+       EMBEDDING_PROVIDER=local
+       EMBEDDING_DIMENSIONS=384
+       SANDBOX_ENABLED=false
+     or click "Sample PR Review" (which defaults to run_sandbox_tests=false).
+  e. Sandbox test_result.status="unavailable" is intentional when Docker is down;
+     the review pipeline does NOT pretend tests passed.
+
+--------------------------------------------------------------------------------
+2. "extension vector is not available" / pgvector missing
+--------------------------------------------------------------------------------
+Error:
+  psycopg.errors.FeatureNotSupported: extension "vector" is not available
+  DETAIL: Could not open extension control file
+  "C:/Program Files/PostgreSQL/15/share/extension/vector.control"
+
+Cause: Local PostgreSQL 15 does not have the pgvector extension installed.
+Fix (choose one):
+  a. Use Compose DB instead: pgvector/pgvector:pg16 already includes vector.
+  b. Keep local Postgres: RepoGuard falls back to JSON embeddings + Python
+     cosine similarity. Migration 0001_initial now detects this safely and logs:
+       pgvector_unavailable_using_json_fallback reason=NotSupportedError
+     /health will show "pgvector": false. This is not a crash.
+  c. If you want real pgvector locally, install pgvector for PostgreSQL 15 from
+     https://github.com/pgvector/pgvector (Windows builds exist) and copy
+     vector.control + vector.dll into PostgreSQL's share/extension and lib folders.
+
+IMPORTANT: If you switch providers (local 384 -> ollama 768), delete/reindex the
+repository so chunk embeddings match the new dimension.
+
+--------------------------------------------------------------------------------
+3. ALEMBIC: "No module named 'pgvector'" OR wrong Python interpreter
+--------------------------------------------------------------------------------
+Error:
+  ModuleNotFoundError: No module named 'pgvector'
+  (when running backend\.venv\Scripts\alembic.exe)
+
+Cause: The console script shebang can point at the base Python instead of the
+venv. Fix: always invoke via the venv python executable:
+  PS> backend\.venv\Scripts\python.exe -m alembic upgrade head
+  PS> backend\.venv\Scripts\python.exe -m alembic current
+  PS> backend\.venv\Scripts\python.exe -m alembic downgrade base
+
+Migration 0001_initial.py imports pgvector lazily only when vector support is
+available, so offline/fallback upgrades work cleanly.
+
+--------------------------------------------------------------------------------
+4. NEXT.JS "#" IN WINDOWS PATH (MOST COMMON FRONTEND ISSUE)
+--------------------------------------------------------------------------------
+Workspace path: D:\GenAI Projects\Project #1 OC\Project #1
+
+Errors seen with Next 15 and Next 14:
+  TypeError: The argument 'path' must be a string, Uint8Array, or URL without
+  null bytes. Received
+  'D:\\GenAI Projects\\Project \x00#1 OC\\Project \x00#1\\frontend\\node_modules\\next\\dist\\pages\\_app.js'
+
+  Error: Could not find the module
+  "D:\GenAI Projects\Project #1 OC\Project #1\frontend\node_modules\next\dist\client\components\client-page.js#ClientPageRoot"
+  in the React Client Manifest.
+
+  Global CSS cannot be imported from files other than your Custom <App>
+  (path '../../../Project \x00#1 OC/Project \x00#1/frontend/styles/globals.css')
+  Error: loader didn't return Buffer or String
+
+Cause: Next.js 14/15 path normalization mis-parses "#" as a URL fragment and
+injects null bytes into resolved loader paths. It is a Next.js Windows bug, NOT
+a bug in this project's code.
+
+Fixes (pick one):
+  a. RECOMMENDED — Build/run frontend via Docker Compose. Inside the container
+     the path is /app (no "#"), and the build succeeds:
+       docker compose up --build
+       Verified route output: "/ (627 ms) 59.8 kB 140 kB First Load JS".
+  b. Copy frontend to a clean path without "#" and run there:
+       PS> robocopy "frontend" "C:\Users\kotth\AppData\Local\Temp\opencode\rgbuild\frontend" /E /XD .next node_modules
+       PS> cd "C:\Users\kotth\AppData\Local\Temp\opencode\rgbuild\frontend"
+       PS> npm install
+       PS> npm run build
+     Verified: "✓ Compiled successfully" and static prerender of /, /_app, /404.
+  c. Rename the parent folder to remove "#" (e.g. "Project #1 OC" -> "Project 1 OC").
+
+Notes:
+  - Next.js 15 top-level "outputFileTracing: false" is ignored; this project
+    uses Next 14.2.35 + outputFileTracing: false in next.config.mjs.
+  - A directory junction/symlink with NODE_OPTIONS=--preserve-symlinks does NOT
+    fix it because Windows still resolves to the real path containing "#".
+
+--------------------------------------------------------------------------------
+5. OLLAMA CONNECTION REFUSED FROM DOCKER
+--------------------------------------------------------------------------------
+Error: HTTPConnectionPool(host='localhost', port=11434): Max retries exceeded
+
+Cause: Inside a container, "localhost" is the container itself, not the host.
+Fix: docker-compose.yml already sets:
+  OLLAMA_BASE_URL=http://host.docker.internal:11434
+On Linux hosts add to backend service:
+  extra_hosts: ["host.docker.internal:host-gateway"]
+(compose already includes extra_hosts: ["host-gateway"] via the host-gateway
+mapping). Verify from inside container:
+  docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://host.docker.internal:11434/api/tags').status)"
+If Ollama is not installed, set LLM_PROVIDER=local and EMBEDDING_PROVIDER=local.
+
+--------------------------------------------------------------------------------
+6. OUT OF DISK SPACE DURING NPM INSTALL
+--------------------------------------------------------------------------------
+Error:
+  npm warn tar TAR_ENTRY_ERROR ENOSPC: no space left on device, write
+
+Cause: D: drive had only 237 MB free during a failed Next 15 install.
+Fix:
+  a. Delete broken build artifacts:
+       Remove-Item -Recurse -Force frontend\node_modules, frontend\.next -ErrorAction SilentlyContinue
+     (Freed ~2.8 GB.)
+  b. Retry with Next 14.2.35 pinned in frontend/package.json.
+  c. Check space: Get-PSDrive D
+
+--------------------------------------------------------------------------------
+7. PYTEST COLLECTION / TEARDOWN ERRORS (FIXED)
+--------------------------------------------------------------------------------
+Errors seen and fixed in this project:
+  - ModuleNotFoundError: No module named 'sample_app'
+    Cause: pytest collected backend/sample_fixtures/tests/test_auth.py.
+    Fix: backend/pytest.ini has "testpaths = tests".
+
+  - PermissionError: [WinError 32] The process cannot access the file because it
+    is being used by another process:
+    'C:\Users\kotth\AppData\Local\Temp\repoguard_pytest.sqlite3'
+    Cause: SQLAlchemy engine still held the Windows SQLite file during teardown.
+    Fix: backend/tests/conftest.py drops tables via Base.metadata.drop_all()
+    and does not unlink the file.
+
+  - LangChainPendingDeprecationWarning: The default value of `allowed_objects`
+    will change in a future version (langgraph/checkpoint/serde/jsonplus.py).
+    Harmless; suppressed via pytest.ini filterwarnings.
+
+Current result: 23 passed.
+
+--------------------------------------------------------------------------------
+8. WEBHOOK RETURNS 401
+--------------------------------------------------------------------------------
+Error: {"detail":"Invalid GitHub webhook signature"}
+Causes:
+  - Secret in GitHub webhook settings differs from GITHUB_WEBHOOK_SECRET in .env.
+  - Secret is still the placeholder "replace-with-random-secret".
+  - Body was modified/re-encoded before computing HMAC (must hash raw bytes).
+  - Header name is not X-Hub-Signature-256.
+Fix: regenerate a random secret, set it in both places, restart backend, and use
+the PowerShell curl example in API_DOCUMENTATION.txt to verify.
+
+--------------------------------------------------------------------------------
+9. SANDBOX "BLOCKED" OR "UNAVAILABLE"
+--------------------------------------------------------------------------------
+  status="blocked": detected test command is not in the allow list
+  (python -m pytest / python -m unittest discover only). No arbitrary shell
+  commands from PR diffs are ever executed.
+  status="unavailable": Docker daemon unreachable or SANDBOX_ENABLED=false.
+  status="skipped": caller passed run_sandbox_tests=false.
+Fix for full sandbox testing: start Docker Desktop; if running backend inside
+Compose, enable the commented /var/run/docker.sock mount (trusted hosts only)
+and ensure the container user can access the socket.
+
+--------------------------------------------------------------------------------
+10. FRONTEND SHOWS "connecting..." / API CALLS FAIL
+--------------------------------------------------------------------------------
+Checklist:
+  a. Backend running? curl http://localhost:8000/health
+  b. NEXT_PUBLIC_API_URL matches backend URL? Default http://localhost:8000.
+  c. CORS: ALLOWED_ORIGINS in .env includes http://localhost:3000 and
+     http://127.0.0.1:3000 (already default).
+  d. API_KEY set? Frontend does not send X-API-Key, so leave API_KEY empty for
+     local dashboard use or add the header in frontend/lib/api.ts.
+  e. 429 Too Many Requests? Increase RATE_LIMIT_PER_MINUTE or wait one minute.
+
+--------------------------------------------------------------------------------
+11. REVIEW TAKES ~45 SECONDS WITH OLLAMA
+--------------------------------------------------------------------------------
+Normal for CPU inference: llama3.2 runs 3 LLM calls (chat/security/logic) and
+multiple nomic-embed-text calls. To speed up:
+  - Use LLM_PROVIDER=local + EMBEDDING_PROVIDER=local (instant, heuristic).
+  - Use a GPU-enabled Ollama or OpenAI-compatible endpoint.
+  - Set run_sandbox_tests=false to skip container startup.

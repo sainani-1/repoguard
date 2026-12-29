@@ -1,0 +1,346 @@
+================================================================================
+RepoGuard — INTERVIEW PREPARATION (Technical, Design, Security, DB/API)
+================================================================================
+65+ questions with strong, specific answers grounded in the actual code.
+Use them to explain every design decision in a technical interview.
+
+================================================================================
+PART 1 — 30 TECHNICAL QUESTIONS
+================================================================================
+1. What does RepoGuard do in one sentence?
+   It indexes GitHub repositories into AST-aware vector chunks, answers
+   codebase questions with cited RAG, and runs an 8-node LangGraph PR review
+   agent with Docker test execution and human approval.
+
+2. Why Tree-sitter instead of regex or line-window chunking?
+   Tree-sitter builds a real syntax tree, so chunks align with functions,
+   classes, methods, and interfaces. Method bodies are visited separately
+   (class_definition does not early-return), giving precise symbol names and
+   line ranges for citations.
+
+3. Which languages are supported?
+   Python (.py), JavaScript (.js/.mjs/.cjs/.jsx), TypeScript (.ts/.tsx) via
+   four Tree-sitter grammars; EXTENSION_TO_LANGUAGE also tags diff files.
+
+4. How is a chunk represented?
+   CodeChunk: path, start_line, end_line, symbol_name, chunk_type, language,
+   content, content_hash, and embedding (pgvector Vector or JSON).
+
+5. Why store content_hash?
+   It enables deterministic re-indexing/deduplication and change detection
+   without re-embedding unchanged symbols.
+
+6. How do embeddings work across providers?
+   embeddings.py exposes local_embed (384-dim deterministic token n-gram hash),
+   ollama_embed (POST /api/embeddings, nomic-embed-text 768-dim), and
+   openai_embed (/v1/embeddings, 1536-dim). embed()/embed_batch() dispatch by
+   EMBEDDING_PROVIDER and normalize/validate dimensions.
+
+7. Why include a deterministic local embedding provider?
+   Zero-dependency offline demos and tests: no Ollama, no API key, no network,
+   still real vector math (cosine similarity) over hashed token features.
+
+8. What happens if embedding dimensions change from 384 to 768?
+   Existing chunks have the old dimension; delete/reindex the repository so
+   all chunk embeddings match the active model. Compose uses 768 for
+   nomic-embed-text; .env.example defaults to 384 for local mode.
+
+9. How does pgvector integration work?
+   db.vector_support_enabled() tries CREATE EXTENSION IF NOT EXISTS vector. If
+   successful, CodeChunk.embedding uses pgvector.sqlalchemy.Vector(dimensions)
+   and retrieval orders by embedding.cosine_distance(query_vector). Otherwise
+   it logs a warning and stores JSON.
+
+10. Why a lexical rerank after vector retrieval?
+    Semantic embeddings can rank nearby concepts above exact identifier
+    matches. Reranking by symbol/path/token overlap makes queries like
+    "authenticate" surface the exact function reliably.
+
+11. What is RAG and how is grounding enforced?
+    retrieve_chunks() fetches top-k relevant AST chunks; answer_question()
+    injects numbered citations into the prompt and instructs the LLM to answer
+    only from context. ChatResponse includes sources[], grounded, provider,
+    token counts, and latency_ms.
+
+12. What does LLM_PROVIDER=local return?
+    A deterministic extractive answer assembled from the retrieved chunks,
+    clearly marked provider="local", with no fabricated claims.
+
+13. What is LangGraph and why use it here?
+    LangGraph is a state-machine framework for multi-step agent workflows.
+    Our StateGraph defines 8 explicit nodes, persists per-node traces, and
+    makes the review pipeline auditable and deterministic in order.
+
+14. Name the 8 review nodes and their responsibilities.
+    diff_analyzer (parse diff/languages), context_retriever (RAG chunks for
+    changed files), test_runner (Docker sandbox), security_reviewer (secrets,
+    eval, shell injection, weak crypto), logic_reviewer (correctness smells),
+    result_validator (dedupe/confidence cap), human_approval (awaiting_approval
+    gate), github_comment_publisher (post only after approval).
+
+15. How are node traces stored?
+    ExecutionTrace rows store node_name, status, started_at, finished_at,
+    duration_ms, tokens_in, tokens_out, error, and JSON detail; the UI
+    Observability and Reviews panels render this timeline.
+
+16. How does the background task run without blocking the POST response?
+    FastAPI BackgroundTasks schedules execute_review_task(review_id,
+    workspace, run_sandbox_tests) after returning ReviewOut with
+    status="queued". The dashboard polls GET /api/reviews/{id}.
+
+17. Why separate "ai_suggestion" from "test_failure" findings?
+    Trust calibration. An LLM/rule finding is a suggestion; only a confirmed
+    non-zero exit from the isolated sandbox produces a test_failure, so the UI
+    never presents a guess as a proven break.
+
+18. How does the test sandbox work?
+    copy_workspace_to_temp() copies the repo, detect_test_command() picks an
+    allow-listed command (python -m pytest / python -m unittest discover), and
+    run_tests() runs it inside a hardened python:3.12-slim Docker container
+    with a 60s timeout, capturing stdout/stderr/exit code.
+
+19. How do you prevent arbitrary command execution from a malicious PR?
+    Strict command allow-list in detect_test_command(); the diff is treated as
+    data, never shell. No `shell=True`, no dynamic command strings.
+
+20. What Docker flags harden the sandbox?
+    user=65532:65532, network_disabled=True, read_only=True, cap_drop=["ALL"],
+    security_opt=["no-new-privileges:true"], mem_limit=512m, nano_cpus=1e9,
+    pids_limit=128, tmpfs /tmp rw,noexec,nosuid,size=128m.
+
+21. What happens when the Docker daemon is unavailable?
+    DockerException is caught and returned as {"status":"unavailable",
+    "error":...}; the review continues with findings marked ai_suggestion.
+    This is verified on this machine where Docker Desktop engine is down.
+
+22. How does GitHubClient talk to GitHub?
+    httpx AsyncClient with Authorization: Bearer GITHUB_TOKEN, Accept:
+    application/vnd.github+json, X-GitHub-Api-Version: 2022-11-28; methods for
+    repo metadata, recursive tree, blob content, PR diff, and review comments.
+
+23. How is a GitHub URL validated?
+    parse_repo_url() enforces https://github.com/{owner}/{repo}, rejecting
+    arbitrary hosts, SSH URLs, or path traversal; returns (owner, name).
+
+24. How does the webhook trigger a review?
+    POST /api/github/webhook verifies X-Hub-Signature-256, parses
+    pull_request open/synchronize/reopened, calls
+    handle_pull_request_webhook(owner, name, pr_number, action), then adds
+    execute_review_task(review_id) to BackgroundTasks.
+
+25. Why does the dashboard poll every 10 seconds instead of WebSockets?
+    Simplicity and stateless horizontal scaling; status/progress/reviews are
+    cheap indexed SQL reads. Polling accelerates while a job is queued/running.
+
+26. How is the Next.js frontend structured?
+    Next.js 14 Pages Router + TypeScript + Tailwind: pages/_app.tsx and
+    pages/index.tsx mount components/Dashboard.tsx, which renders 5 panels
+    (Overview, Repositories, Chat, Reviews, Observability) and uses lib/api.ts
+    for typed fetch calls.
+
+27. How does the frontend render markdown and citations?
+    react-markdown + remark-gfm render assistant answers; each SourceCitation
+    renders a clickable file:line chip; provider/tokens/latency badges show
+    operational context.
+
+28. How are tests organized and what do they cover?
+    backend/tests/: conftest.py (temp SQLite, env isolation), test_parser.py,
+    test_embeddings_rag.py, test_security.py, test_sandbox.py, test_github.py,
+    test_agent.py, test_api.py. 23 tests cover end-to-end API workflows and
+    security policies, passing in ~12s.
+
+29. How is observability implemented?
+    structlog with secret redaction + execution_traces + chat_messages token
+    counts + /api/metrics + /api/status + /health. Every LLM call records
+    tokens_in/tokens_out and latency.
+
+30. What known warning appears in test output?
+    LangChainPendingDeprecationWarning about `allowed_objects` from
+    langgraph/checkpoint/serde/jsonplus.py; harmless and filtered in pytest.ini.
+
+================================================================================
+PART 2 — 15 DESIGN QUESTIONS
+================================================================================
+31. Why FastAPI instead of Flask/Django?
+    Async support for httpx GitHub calls, Pydantic v2 validation and OpenAPI
+    docs auto-generated at /docs, dependency injection for DB/session, and
+    native BackgroundTasks for simple task execution.
+
+32. Why SQLAlchemy 2 + Alembic instead of raw SQL?
+    Typed ORM models, relationship cascade deletes, dialect-agnostic vector
+    column negotiation (Vector vs JSON), and versioned reproducible migrations.
+
+33. Why pgvector plus a JSON fallback?
+    Production Compose gets real vector similarity with HNSW/IVFFlat potential;
+    local installs lacking the extension still work with Python cosine so setup
+    never hard-blocks on native C extensions.
+
+34. Why Ollama as the default demo provider?
+    Free, local, private (source code never leaves the machine), no API key,
+    and easy swap to OpenAI via provider abstraction.
+
+35. Why enforce human approval before publishing comments?
+    AI review findings can be false positives. REQUIRE_HUMAN_APPROVAL=true
+    makes the agent advisory by default; status awaiting_approval blocks the
+    publish node until an explicit approve call.
+
+36. Why separate indexing from review?
+    Repository indexing is expensive (parse + embed every file); doing it once
+    lets many PR reviews and chat queries reuse the same chunks.
+
+37. Why support a built-in sample fixture?
+    Lets a new user verify parsing, RAG, chat, diffs, findings, sandbox, and
+    approval in 60 seconds without a GitHub token or public repo.
+
+38. How would you scale background jobs for production?
+    Replace FastAPI BackgroundTasks with Celery/Arq/RQ + dedicated worker
+    containers, add task retries/dead-lettering, and move sandbox execution to
+    an isolated worker pool.
+
+39. How would you support 100k+ chunks efficiently?
+    Add pgvector HNSW index, batch embeddings, incremental re-index via
+    content_hash and git diff, and partition code_chunks by repository_id.
+
+40. How would you add multi-tenant isolation?
+    Add organizations/users table, tenant_id FK on every table, row-level
+    security in Postgres, per-tenant rate limits and sandbox quotas, and
+    signed short-lived API tokens.
+
+41. How would you make LLM outputs more reliable?
+    Structured JSON schemas (Pydantic), self-consistency sampling, reranking
+    findings against retrieved line ranges, and requiring file:line evidence
+    for every finding.
+
+42. How do you handle model/provider failure?
+    Provider abstraction catches upstream errors and falls back to deterministic
+    local mode where possible, marks status=failed with error_message instead
+    of crashing, and records the failing node in execution_traces.
+
+43. Why store diff_text on the Review row?
+    Re-runnable reviews (/run-tests) and reproducibility; the exact input that
+    produced findings is preserved even if the GitHub PR changes later.
+
+44. Why use BackgroundTasks instead of synchronous execution?
+    LLM + Docker review takes ~45s; returning 201 immediately with status
+    "queued" keeps the API responsive and lets the UI show live progress.
+
+45. What is the biggest trade-off in this architecture?
+    JSON vector fallback trades query performance at scale for zero-setup
+    reliability; real deployments should enable pgvector with an ANN index.
+
+================================================================================
+PART 3 — 10 SECURITY QUESTIONS
+================================================================================
+46. How are webhook payloads authenticated?
+    hmac.compare_digest over HMAC-SHA256(GITHUB_WEBHOOK_SECRET, raw_body)
+    compared to X-Hub-Signature-256; invalid signatures return 401.
+
+47. How is SSRF prevented when connecting repos?
+    parse_repo_url() restricts host to github.com and path to two segments;
+    no user-supplied base URL is passed to httpx.
+
+48. How is API abuse limited?
+    RateLimiter uses Redis fixed/sliding window keyed by X-API-Key or client IP
+    (fallback in-memory dict), returning 429 when RATE_LIMIT_PER_MINUTE is
+    exceeded.
+
+49. How are secrets kept out of logs?
+    logging_config.py installs a structlog processor that redacts keys and
+    values matching sensitive patterns (token, secret, password, api_key).
+    .env is excluded from the release ZIP.
+
+50. Why is the sandbox container non-root and read-only?
+    Defense in depth: untrusted PR code cannot modify the image, install
+    persistent binaries, or escalate privileges; cap_drop=ALL and
+    no-new-privileges reinforce this.
+
+51. Why disable networking in the sandbox?
+    Prevents malicious test code from exfiltrating source, secrets, or env
+    variables, or hitting internal services.
+
+52. What is the risk of mounting /var/run/docker.sock in Compose?
+    It grants root-equivalent control of the host. It is commented out by
+    default with an explicit warning; enable only on isolated trusted hosts.
+
+53. How do you prevent prompt injection in PR diffs?
+    Diff content is passed as untrusted data inside delimiters, sandboxed
+    commands are allow-listed, no tool call is derived from diff text, and
+    human approval gates any external side effect (publishing comments).
+
+54. How is optional API authentication implemented?
+    require_api_key compares X-API-Key to API_KEY with secrets.compare_digest
+    when configured; /health and webhook remain reachable for probes/GitHub.
+
+55. What is still required for a hardened multi-tenant deployment?
+    Dedicated sandbox daemon or microVM isolation, network egress rules,
+    per-tenant secrets/quotas, audit logs, and dependency vulnerability
+    scanning in CI.
+
+================================================================================
+PART 4 — 10 DATABASE & API QUESTIONS
+================================================================================
+56. What are the six tables and their relationships?
+    repositories (1:N) code_chunks, chat_messages, reviews;
+    reviews (1:N) review_comments and execution_traces.
+
+57. How does init_db() relate to Alembic?
+    init_db() calls Base.metadata.create_all() for convenient local startup;
+    production should run `python -m alembic upgrade head` explicitly.
+    Migration 0001_initial.py defines the same schema with a safe vector check.
+
+58. Why does db.py use a dynamic embedding column type?
+    SQLAlchemy needs the Python type at import time, but pgvector availability
+    is a runtime check. vector_support_enabled() decides Vector(dim) vs JSON
+    once and keeps ORM and migration consistent.
+
+59. How are cascade deletes handled?
+    SQLAlchemy relationship cascade="all, delete-orphan" plus FK ONDELETE
+    CASCADE removes chunks, chats, findings, and traces when a repo is deleted.
+
+60. How does the API return structured errors?
+    HTTPException with {"detail": "..."} and codes 400/401/404/409/429/502;
+    Pydantic validation errors return 422 with field details.
+
+61. What does POST /api/repositories accept?
+    {"source":"sample"} or {"source":"github",
+    "url":"https://github.com/owner/repo"}; returns 201 RepositoryOut and
+    starts indexing asynchronously.
+
+62. What does POST /api/reviews?repo_id=1 accept?
+    ReviewCreate: optional pr_number, diff, pr_title, head_sha,
+    run_sandbox_tests (default true). Without diff/pr_number it uses
+    backend/sample_fixtures/sample_pr.diff.
+
+63. How does approve differ from reject?
+    approve requires status awaiting_approval/approved/published, calls
+    publish_approved_review() (posts to GitHub only if a real PR/token exist),
+    and sets approved/published. reject sets status="rejected" with reason.
+
+64. What does /api/metrics aggregate?
+    Counts repositories, chunks, reviews, published comments, sum of chat +
+    review tokens_in/tokens_out, mean review duration, and failed review count.
+
+65. How do you test API flows without Docker or GitHub?
+    conftest.py overrides DATABASE_URL to a temp SQLite file, REDIS_URL to an
+    unused port, LLM_PROVIDER/EMBEDDING_PROVIDER to local, and uses
+    fastapi.testclient.TestClient; test_api.py exercises full chat/review/
+    approve/reject/webhook flows offline.
+
+================================================================================
+FUTURE SCOPE (Concrete Next Iterations)
+================================================================================
+1. Replace BackgroundTasks with Celery + Redis/RabbitMQ workers and retries.
+2. Add pgvector HNSW index + incremental git-diff re-indexing by content_hash.
+3. Add Firecracker/gVisor remote sandbox for safe multi-tenant test execution.
+4. Add OAuth login, organizations, and per-tenant repositories/quotas.
+5. Support more languages (Go, Rust, Java, C#) via Tree-sitter grammars.
+6. Add multi-file PR context graph (imports/callers) for higher-precision
+   findings and cross-file impact analysis.
+7. Add evaluation harness (ground-truth Q&A + defect benchmarks) to measure
+   retrieval recall and finding precision across models.
+8. Add SSE or WebSocket streaming for token-by-token chat answers and live
+   workflow node updates.
+9. Add CI GitHub App with installation tokens and commit-status checks.
+10. Add cost tracking, token budgets per org, and model routing (small model
+    for triage, larger model for final review).
+================================================================================
